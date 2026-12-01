@@ -1,5 +1,5 @@
 ##
-# (c) 2021-2025
+# (c) 2021-2026
 #     Cloud Ops Works LLC - https://cloudops.works/
 #     Find us on:
 #       GitHub: https://github.com/cloudopsworks
@@ -7,14 +7,14 @@
 #     Distributed Under Apache v2.0 License
 #
 
-
+# Validation records for names inside var.domain_zone (apex and subdomains).
 resource "aws_route53_record" "local_cert_validation" {
   for_each = {
     for dvo in local.domain_validations : dvo.domain_name => {
       name   = dvo.resource_record_name
       record = dvo.resource_record_value
       type   = dvo.resource_record_type
-    } if endswith(dvo.domain_name, var.domain_zone) && var.cross_account != true && var.external_dns_zone == false && var.certificate_type == "external" && var.create
+    } if local.route53_local && (dvo.domain_name == var.domain_zone || endswith(dvo.domain_name, ".${var.domain_zone}"))
   }
   allow_overwrite = true
   name            = each.value.name
@@ -24,13 +24,14 @@ resource "aws_route53_record" "local_cert_validation" {
   zone_id         = data.aws_route53_zone.local_zone[0].id
 }
 
+# Validation records for SANs that live in one of var.additional_domain_zones.
 resource "aws_route53_record" "local_cert_validation_addtl" {
   for_each = {
     for dvo in local.domain_validations : dvo.domain_name => {
       name   = dvo.resource_record_name
       record = dvo.resource_record_value
       type   = dvo.resource_record_type
-    } if !endswith(dvo.domain_name, var.domain_zone) && var.cross_account != true && var.external_dns_zone == false && var.certificate_type == "external" && var.create && length(var.additional_domain_zones) > 0
+    } if local.route53_local && length(var.additional_domain_zones) > 0 && !(dvo.domain_name == var.domain_zone || endswith(dvo.domain_name, ".${var.domain_zone}"))
   }
   allow_overwrite = true
   name            = each.value.name
@@ -41,7 +42,7 @@ resource "aws_route53_record" "local_cert_validation_addtl" {
 }
 
 resource "aws_acm_certificate_validation" "local_cert_validation" {
-  count           = var.cross_account != true && var.external_dns_zone == false && var.certificate_type == "external" && var.create ? 1 : 0
+  count           = local.route53_local ? 1 : 0
   certificate_arn = aws_acm_certificate.this[0].arn
   validation_record_fqdns = concat(
     [for record in aws_route53_record.local_cert_validation : record.fqdn],
