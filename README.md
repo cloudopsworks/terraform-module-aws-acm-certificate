@@ -3,8 +3,7 @@
   ** 
   ** This file was automatically generated. 
   ** 1) Make all changes to `README.yaml` 
-  ** 2) Run `make init` (you only need to do this once)
-  ** 3) Run`make readme` to rebuild this file. 
+  ** 2) Run `tronador readme build` to rebuild this file.
   -->
 [![README Header][readme_header_img]][readme_header_link]
 
@@ -51,15 +50,69 @@ We have [*lots of terraform modules*][terraform_modules] that are Open Source an
 This module provides a single ACM workflow that fits the most common certificate
 delivery patterns used in Cloud Ops Works Terragrunt stacks:
 
-- **External ACM certificates** with automatic DNS validation record management.
-- **Cross-account Route53 validation** by generating an aliased provider block in the
-  scaffolded Terragrunt layer.
-- **Imported ACM certificates** loaded from AWS Secrets Manager secrets.
-- **Internal ACM certificates** issued from AWS Private Certificate Authority with
-  optional early renewal windows.
-- **Multi-domain coverage** through SAN entries and additional validation zones.
-- **Terragrunt-friendly scaffolding** with generated `terragrunt.hcl`, `inputs.yaml`,
-  and `local-tags.json` files.
+| Certificate type | `certificate_type` | Issued by | Validation |
+|------------------|--------------------|-----------|------------|
+| Public           | `external` (default) | ACM     | DNS, through Route53 in the same account, another account, or an external DNS provider |
+| Private          | `internal`         | AWS Private CA (`internal_ca_arn`) | None, issued immediately |
+| Imported         | `imported`         | Your CA, loaded from Secrets Manager (`imported_cert_secret_name`) | None |
+
+Highlights:
+
+- **Automatic DNS validation** for public certificates: one Route53 record per domain,
+  and the module waits for issuance before returning the ARN.
+- **Cross-account Route53 validation** through the `aws.cross_account` provider, which the
+  scaffolded `terragrunt.hcl` generates for you.
+- **Multi-zone SANs**: names inside `domain_zone` validate there; other SANs validate in
+  the most specific matching zone from `additional_domain_zones`. Cross-account
+  validation uses those zones when you opt in with `cross_account_additional_zones`.
+- **External DNS** support: set `external_dns_zone` and publish the records from the
+  `acm_certificate_validation_options` output yourself.
+- **Certificate options**: transparency logging, exportable public certificates and the key
+  algorithm (`RSA_2048`, `EC_prime256v1`, `EC_secp384r1`, ...). Every option is optional
+  and keeps the ACM default when left out.
+- **Early renewal** of private certificates (`early_renewal_days`).
+- **Clear failures**: missing `internal_ca_arn` or `imported_cert_secret_name`, malformed
+  secrets and invalid options fail at plan time with an explicit message.
+- **Route53 is only used when needed**: internal and imported certificates do not look up
+  any hosted zone.
+
+### Backward compatibility
+
+Version 1.4 adds features without changing existing behaviour. Resource addresses,
+variables and outputs are unchanged, so upgrading from 1.3.x produces no replacement.
+New behaviour is opt-in:
+
+- `options.key_algorithm` was ignored before 1.4 and is now applied. Changing the key
+  algorithm replaces the certificate.
+- Cross-account validation of `additional_domain_zones` needs
+  `cross_account_additional_zones: true`. Enabling it replaces the validation resource once.
+- A malformed `cert_chain` in an imported secret now fails the plan, as in earlier
+  versions, instead of being dropped.
+The misspelled `acm_certificate_renewal_elegibility` output is kept next to the new
+`acm_certificate_renewal_eligibility`. The `alerts` input is accepted for parent modules
+that forward it, but the module does not create alarms.
+
+### Requirements
+
+| Name | Version |
+|------|---------|
+| Terraform / OpenTofu | `>= 1.3` |
+| AWS provider (`hashicorp/aws`) | `~> 6.35` |
+
+The module always declares the `aws.cross_account` provider alias. When you call it as a
+child module, pass both providers (they can be the same provider when you do not use
+cross-account validation):
+
+```hcl
+module "certificate" {
+  source = "git::https://github.com/cloudopsworks/terraform-module-aws-acm-certificate.git?ref=v1.4.0"
+  providers = {
+    aws               = aws
+    aws.cross_account = aws.dns
+  }
+  # ...
+}
+```
 
 ## Usage
 
@@ -82,6 +135,7 @@ cd <environment>/<region>/<spoke>/acm-certificate
 terragrunt scaffold github.com/cloudopsworks/terraform-module-aws-acm-certificate
 
 # 3. Edit inputs.yaml with deployment-specific values
+#    (all keys and comments are pre-populated from .boilerplate/inputs.yaml)
 vi inputs.yaml
 
 # 4. Apply
@@ -90,50 +144,94 @@ terragrunt apply
 
 ### Generated `inputs.yaml`
 
-After scaffolding, Terragrunt generates an `inputs.yaml` file with the module-specific
-inputs below:
+Scaffold copies `.boilerplate/inputs.yaml` into the deployment directory. Uncomment the
+keys you need (your editor's toggle-comment removes the `# ` and keeps valid YAML):
 
 ```yaml
-#name: ""                    # (Optional) Explicit ACM resource name. Overrides name_prefix when set. Default: ""
-#name_prefix: "managed-cert" # (Optional) Prefix used when name is empty. Default: "managed-cert"
-#create: true                 # (Optional) Set to false to skip all ACM and Route53 resources. Default: true
-
-certificate_type: "external" # (Optional) Certificate mode. Valid values: "external", "internal", "imported". Default: "external"
-domain_zone: "example.com"   # (Required for external/internal) Primary DNS zone used for the certificate. Example: "example.com"
-#domain_alias: "app"         # (Optional) Host label prepended to domain_zone. Example: "app" -> "app.example.com". Default: ""
-#domain_alternates:           # (Optional) Subject Alternative Names (SANs) for the certificate. Default: []
-#  - "*.example.com"
-#additional_domain_zones:     # (Optional) Extra Route53 zones used to validate SANs outside domain_zone. Default: []
-#  - "example.net"
-
-# Cross-account Route53 validation.
-#cross_account:
-#  enabled: false             # (Optional) Enable Route53 lookups/records in another AWS account. Default: false
-#  alias: "cross_account"    # (Optional) AWS provider alias generated in terragrunt.hcl. Default: "cross_account"
-#  region: "us-east-1"       # (Optional) Region for the cross-account AWS provider. Defaults to global-inputs.yaml default.region.
-#  sts_role_arn: "arn:aws:iam::111122223333:role/TerragruntCrossAccountRole" # (Optional) Role assumed for cross-account Route53 access.
-
-#private_zone: false          # (Optional) Set true when the validation zone is a private Route53 hosted zone. Default: false
-#external_dns_zone: false     # (Optional) Set true when DNS validation records are managed outside Route53. Default: false
-
-#imported_cert_secret_name: "" # (Required when certificate_type = "imported") Secrets Manager secret containing base64-encoded keys: key, public_key, cert_chain. Default: ""
-#internal_ca_arn: ""           # (Required when certificate_type = "internal") AWS Private CA ARN used to issue the certificate. Default: ""
-#early_renewal_days: 30         # (Optional) Days before expiry to renew internal certificates. Only used for internal certificates. Default: 0
-
-#options:                     # (Optional) ACM certificate options. Default: {}
-#  certificate_transparency: true # (Optional) Enable certificate transparency logging for eligible public certificates. Default: unset/provider default
-#  exportable: false             # (Optional) Make the certificate exportable when ACM supports it. Default: unset/provider default
-
-#alerts:                      # (Optional) Optional alert settings exposed by the module interface. Default: {}
-#  enabled: false             # (Optional) Enable alert metadata. Default: false
-#  priority: 3                # (Optional) Alert priority/severity. Default: 3
-#  sns_topic_arn: ""         # (Optional) SNS topic ARN recorded in the alert settings. Default: ""
+## AWS ACM certificate deployment inputs.
+# Uncomment the keys you need. Keys left commented use the module defaults.
+# Organization, spoke and tags come from the Terragrunt hierarchy, not this file.
+#
+## Certificate naming.
+# The Name tag is applied to external certificates only.
+#
+# name: ""                      # (Optional) Explicit Name tag for the certificate. Overrides name_prefix when set. Default: "".
+# name_prefix: "managed-cert"   # (Optional) Prefix for the generated Name tag "<name_prefix>-<system_name>" when name is empty. Default: "managed-cert".
+# create: true                  # (Optional) Set to false to skip every ACM and Route53 resource. Default: true.
+#
+## Certificate type and domains.
+# The certificate domain is "<domain_alias>.<domain_zone>", or domain_zone alone when the alias is empty.
+#
+certificate_type: "external"    # (Optional) Certificate mode: external (public, DNS validated) | internal (AWS Private CA) | imported (Secrets Manager). Default: "external".
+domain_zone: "example.com"      # (Required for external/internal) Primary DNS zone, also the Route53 zone used for validation. Default: "example.com".
+# domain_alias: "app"           # (Optional) Host label prepended to domain_zone, e.g. "app" gives "app.example.com". Default: "".
+# domain_alternates:            # (Optional) Subject Alternative Names (SANs) as full names. Default: [].
+  # - "*.app.example.com"
+  # - "app.example.net"
+#
+## Route53 zones that hold SANs outside domain_zone.
+# Names inside domain_zone always validate there; any other SAN validates in the most specific additional zone that contains it.
+# Cross-account validation uses these zones only when cross_account_additional_zones is true.
+#
+# additional_domain_zones:      # (Optional) Extra Route53 zones for SAN validation. Default: [].
+  # - "example.net"
+#
+## Cross-account Route53 validation (external certificates only).
+# Terragrunt maps cross_account.enabled to the module's boolean cross_account input.
+# The other keys configure the aws.cross_account provider generated in terragrunt.hcl.
+#
+# cross_account:                # (Optional) Cross-account DNS validation settings. Default: disabled.
+  # enabled: false              # (Optional) Create validation records in the zone of another AWS account. Default: false.
+  # alias: "cross_account"      # (Optional) Alias of the generated AWS provider. Keep "cross_account" unless you know why. Default: "cross_account".
+  # region: "us-east-1"         # (Optional) Region of the cross-account provider. Default: default.region from global-inputs.yaml.
+  # sts_role_arn: "arn:aws:iam::111122223333:role/TerragruntCrossAccountRole" # (Optional) Role assumed in the DNS account. Default: default.sts_role_arn from global-inputs.yaml.
+#
+## Opt-in: also validate SANs from additional_domain_zones in the cross account.
+# Before this flag existed, cross-account validation ignored additional_domain_zones.
+# Enabling it on an existing deployment replaces the certificate validation resource once.
+#
+# cross_account_additional_zones: false # (Optional) Look up additional_domain_zones in the cross account and write their validation records there. Default: false.
+#
+## DNS validation behaviour.
+#
+# private_zone: false           # (Optional) Look up the validation zones as private Route53 hosted zones. Default: false.
+# external_dns_zone: false      # (Optional) Skip Route53 and publish the acm_certificate_validation_options output records yourself. Default: false.
+#
+## Imported certificates (certificate_type = "imported").
+# The secret is a JSON document with base64-encoded entries "key" and "public_key".
+# The "cert_chain" entry is optional.
+#
+# imported_cert_secret_name: "" # (Required for imported) Name of the Secrets Manager secret holding the certificate. Default: "".
+#
+## Internal certificates (certificate_type = "internal").
+#
+# internal_ca_arn: ""           # (Required for internal) ARN of an existing, active AWS Private CA. Default: "".
+# early_renewal_days: 30        # (Optional) Days before expiry when ACM renews an internal certificate. 0 keeps the ACM default. Default: 0.
+#
+## Certificate options.
+# Every key is optional and a key left out keeps the ACM default.
+# Changing key_algorithm replaces the certificate.
+#
+# options:                      # (Optional) ACM certificate options. Default: {}.
+  # certificate_transparency: true # (Optional) Certificate transparency logging: true (ENABLED) | false (DISABLED). Default: ACM default (ENABLED).
+  # exportable: false           # (Optional) Allow exporting the public certificate and key: true (ENABLED, extra charges) | false (DISABLED). Default: ACM default (DISABLED).
+  # key_algorithm: "RSA_2048"   # (Optional) Key algorithm for external/internal certificates: RSA_1024 | RSA_2048 | RSA_3072 | RSA_4096 | EC_prime256v1 | EC_secp384r1 | EC_secp521r1. Public certificates accept RSA_2048, EC_prime256v1 and EC_secp384r1. Default: RSA_2048.
+#
+## Alert metadata.
+# Accepted and validated for parent modules that forward their alert settings.
+# The module does not create alarms from these values.
+#
+# alerts:                       # (Optional) Alert settings. Default: {}.
+  # enabled: false              # (Optional) Alert enablement flag. Default: false.
+  # priority: 3                 # (Optional) Alert priority. Default: 3.
+  # sns_topic_arn: ""           # (Optional) SNS topic ARN for alert notifications. Default: "".
 ```
 
 ### Generated `terragrunt.hcl`
 
-The scaffold also renders a `terragrunt.hcl` that loads `inputs.yaml`, derives the
-cross-account provider settings, and maps the file into module inputs:
+Scaffold also renders a `terragrunt.hcl` that loads `inputs.yaml` as `local.local_vars`,
+generates the `aws.cross_account` provider from the `cross_account` object, and maps each
+module input:
 
 ```hcl
 locals {
@@ -149,6 +247,7 @@ locals {
   env_tags    = jsondecode(file(find_in_parent_folders("env-tags.json")))
   global_tags = jsondecode(file(find_in_parent_folders("global-tags.json")))
 
+  # Cross Account variables
   cross_account              = try(local.local_vars.cross_account.enabled, false)
   cross_account_alias        = try(local.local_vars.cross_account.alias, "cross_account")
   cross_account_region       = try(local.local_vars.cross_account.region, local.global_vars.default.region)
@@ -167,6 +266,7 @@ include "root" {
   path = find_in_parent_folders("root.hcl")
 }
 
+# Generate cross-account AWS provider block when the module validates Route53 records in another account.
 generate "provider_l" {
   path        = "provider.l.tf"
   if_exists   = "overwrite_terragrunt"
@@ -185,33 +285,56 @@ EOF_PROVIDER
 }
 
 terraform {
-  source = "git::https://github.com/cloudopsworks/terraform-module-aws-acm-certificate.git?ref=v1.3.5"
+  source = "git::https://github.com/cloudopsworks/terraform-module-aws-acm-certificate.git?ref=v1.4.0"
 }
 
 inputs = {
-  is_hub    = false
-  org       = local.env_vars.org
-  spoke_def = local.spoke_vars.spoke
-
-  certificate_type        = local.local_vars.certificate_type
-  domain_zone             = local.local_vars.domain_zone
-  domain_alias            = try(local.local_vars.domain_alias, "")
-  domain_alternates       = try(local.local_vars.domain_alternates, [])
-  additional_domain_zones = try(local.local_vars.additional_domain_zones, [])
-  create                  = try(local.local_vars.create, true)
-  external_dns_zone       = try(local.local_vars.external_dns_zone, false)
-  imported_cert_secret_name = try(local.local_vars.imported_cert_secret_name, "")
-  internal_ca_arn         = try(local.local_vars.internal_ca_arn, "")
-  early_renewal_days      = try(local.local_vars.early_renewal_days, 0)
-  name                    = try(local.local_vars.name, "")
-  name_prefix             = try(local.local_vars.name_prefix, "managed-cert")
-  options                 = try(local.local_vars.options, {})
-  alerts                  = try(local.local_vars.alerts, {})
-  private_zone            = try(local.local_vars.private_zone, false)
-
-  cross_account = local.cross_account
-  extra_tags    = local.tags
+  is_hub                         = false
+  org                            = local.env_vars.org
+  spoke_def                      = local.spoke_vars.spoke
+  additional_domain_zones        = try(local.local_vars.additional_domain_zones, [])
+  alerts                         = try(local.local_vars.alerts, {})
+  certificate_type               = try(local.local_vars.certificate_type, "external")
+  create                         = try(local.local_vars.create, true)
+  domain_alias                   = try(local.local_vars.domain_alias, "")
+  domain_alternates              = try(local.local_vars.domain_alternates, [])
+  domain_zone                    = try(local.local_vars.domain_zone, "example.com")
+  early_renewal_days             = try(local.local_vars.early_renewal_days, 0)
+  external_dns_zone              = try(local.local_vars.external_dns_zone, false)
+  imported_cert_secret_name      = try(local.local_vars.imported_cert_secret_name, "")
+  internal_ca_arn                = try(local.local_vars.internal_ca_arn, "")
+  name                           = try(local.local_vars.name, "")
+  name_prefix                    = try(local.local_vars.name_prefix, "managed-cert")
+  options                        = try(local.local_vars.options, {})
+  private_zone                   = try(local.local_vars.private_zone, false)
+  cross_account_additional_zones = try(local.local_vars.cross_account_additional_zones, false)
+  cross_account                  = local.cross_account
+  extra_tags                     = local.tags
 }
+```
+
+### Outputs
+
+| Output | Description |
+|--------|-------------|
+| `acm_certificate_arn` | Certificate ARN. For Route53-validated public certificates it is returned after validation completes. `""` when `create = false`. |
+| `acm_certificate_id` | Certificate ID. |
+| `acm_certificate_domain_name` | Primary domain name. |
+| `acm_certificate_subject_alternative_names` | SANs reported by ACM. |
+| `acm_certificate_key_algorithm` | Key algorithm of the certificate. |
+| `acm_certificate_status` | ACM status (`PENDING_VALIDATION`, `ISSUED`, ...). |
+| `acm_certificate_validation_options` | Records to publish yourself when `external_dns_zone = true`. |
+| `acm_certificate_validation_record_fqdns` | FQDNs of the Route53 validation records managed by the module. |
+| `acm_certificate_renewal_eligibility` | Renewal eligibility. `acm_certificate_renewal_elegibility` is a deprecated alias. |
+| `acm_certificate_issue_date` / `acm_certificate_expire_date` | Validity window (`not_before` / `not_after`). |
+
+### Testing
+
+Plan-only tests with mocked providers live in `tests/` and run in CI on every pull request:
+
+```sh
+tofu init -backend=false -test-directory=tests
+tofu test -test-directory=tests
 ```
 
 ## Quick Start
@@ -226,6 +349,7 @@ inputs = {
 2. Edit `inputs.yaml` for your certificate type:
    - Set `certificate_type` to `external`, `imported`, or `internal`
    - Set `domain_zone` and optional `domain_alias` / `domain_alternates`
+   - For SANs in other hosted zones, list those zones in `additional_domain_zones`
    - For `imported`, set `imported_cert_secret_name`
    - For `internal`, set `internal_ca_arn` and optional `early_renewal_days`
    - For cross-account DNS validation, define the `cross_account` object
@@ -241,14 +365,17 @@ inputs = {
    ```
 
 5. Monitor validation/issuance:
-   - External certificates: ensure DNS validation records propagate
-   - Imported certificates: verify the Secrets Manager payload contains `key`, `public_key`, and `cert_chain`
-   - Internal certificates: verify the referenced Private CA is active and authorized
+   - External certificates: the apply waits until ACM issues the certificate (DNS records must resolve)
+   - External DNS: publish the `acm_certificate_validation_options` records in your DNS provider
+   - Imported certificates: verify the Secrets Manager payload contains `key` and `public_key` (and optionally `cert_chain`)
+   - Internal certificates: verify the referenced Private CA is active and ACM is allowed to issue from it
 
 
 ## Examples
 
-### External certificate with Route53 validation
+All examples show only the keys you change in `inputs.yaml`.
+
+### Public certificate with Route53 validation
 
 ```yaml
 certificate_type: "external"
@@ -258,7 +385,23 @@ domain_alternates:
   - "*.app.example.com"
 options:
   certificate_transparency: true
-  exportable: false
+  key_algorithm: "EC_prime256v1"
+```
+
+### SANs spread over several hosted zones
+
+`api.example.net` validates in `example.net`; `api.eu.example.net` validates in the more
+specific `eu.example.net` zone.
+
+```yaml
+domain_zone: "example.com"
+domain_alias: "api"
+domain_alternates:
+  - "api.example.net"
+  - "api.eu.example.net"
+additional_domain_zones:
+  - "example.net"
+  - "eu.example.net"
 ```
 
 ### Cross-account Route53 validation
@@ -267,28 +410,47 @@ options:
 certificate_type: "external"
 domain_zone: "example.com"
 domain_alias: "api"
-cross_account:
-  enabled: true
-  alias: "dns_account"
-  region: "us-east-1"
-  sts_role_arn: "arn:aws:iam::111122223333:role/TerragruntCrossAccountRole"
 domain_alternates:
   - "api.example.net"
 additional_domain_zones:
   - "example.net"
+cross_account:
+  enabled: true
+  region: "us-east-1"
+  sts_role_arn: "arn:aws:iam::111122223333:role/TerragruntCrossAccountRole"
+cross_account_additional_zones: true   # validate api.example.net in the cross account too
 ```
+
+### Validation records in an external DNS provider
+
+```yaml
+domain_zone: "example.com"
+domain_alias: "www"
+external_dns_zone: true
+```
+
+Publish each entry of the `acm_certificate_validation_options` output
+(`resource_record_name`, `resource_record_type`, `resource_record_value`) in your DNS
+provider. ACM issues the certificate once the records resolve.
 
 ### Imported certificate from Secrets Manager
 
 ```yaml
 certificate_type: "imported"
-domain_zone: "example.com"
 imported_cert_secret_name: "/platform/shared/acm/wildcard-example-com"
-options:
-  exportable: true
 ```
 
-### Internal certificate from AWS Private CA
+The secret must be a JSON document with base64-encoded PEM values:
+
+```json
+{
+  "key": "<base64 PEM private key>",
+  "public_key": "<base64 PEM certificate>",
+  "cert_chain": "<base64 PEM chain, optional>"
+}
+```
+
+### Private certificate from AWS Private CA
 
 ```yaml
 certificate_type: "internal"
@@ -297,7 +459,7 @@ domain_alias: "service"
 internal_ca_arn: "arn:aws:acm-pca:us-east-1:111122223333:certificate-authority/12345678-1234-1234-1234-123456789012"
 early_renewal_days: 30
 options:
-  exportable: true
+  key_algorithm: "EC_secp384r1"
 ```
 
 
@@ -317,37 +479,39 @@ Available targets:
 ## Requirements
 
 | Name | Version |
-|------|---------|
+| ---- | ------- |
 | <a name="requirement_terraform"></a> [terraform](#requirement\_terraform) | >= 1.3 |
 | <a name="requirement_aws"></a> [aws](#requirement\_aws) | ~> 6.35 |
 
 ## Providers
 
 | Name | Version |
-|------|---------|
-| <a name="provider_aws"></a> [aws](#provider\_aws) | ~> 6.35 |
-| <a name="provider_aws.cross_account"></a> [aws.cross\_account](#provider\_aws.cross\_account) | ~> 6.35 |
+| ---- | ------- |
+| <a name="provider_aws"></a> [aws](#provider\_aws) | 6.74.0 |
+| <a name="provider_aws.cross_account"></a> [aws.cross\_account](#provider\_aws.cross\_account) | 6.74.0 |
 
 ## Modules
 
 | Name | Source | Version |
-|------|--------|---------|
-| <a name="module_tags"></a> [tags](#module\_tags) | cloudopsworks/tags/local | 1.0.9 |
+| ---- | ------ | ------- |
+| <a name="module_tags"></a> [tags](#module\_tags) | cloudopsworks/tags/local | 1.0.10 |
 
 ## Resources
 
 | Name | Type |
-|------|------|
+| ---- | ---- |
 | [aws_acm_certificate.imported](https://registry.terraform.io/providers/hashicorp/aws/latest/docs/resources/acm_certificate) | resource |
 | [aws_acm_certificate.internal](https://registry.terraform.io/providers/hashicorp/aws/latest/docs/resources/acm_certificate) | resource |
 | [aws_acm_certificate.this](https://registry.terraform.io/providers/hashicorp/aws/latest/docs/resources/acm_certificate) | resource |
 | [aws_acm_certificate_validation.cross_cert_validation](https://registry.terraform.io/providers/hashicorp/aws/latest/docs/resources/acm_certificate_validation) | resource |
 | [aws_acm_certificate_validation.local_cert_validation](https://registry.terraform.io/providers/hashicorp/aws/latest/docs/resources/acm_certificate_validation) | resource |
 | [aws_route53_record.cross_cert_validation](https://registry.terraform.io/providers/hashicorp/aws/latest/docs/resources/route53_record) | resource |
+| [aws_route53_record.cross_cert_validation_addtl](https://registry.terraform.io/providers/hashicorp/aws/latest/docs/resources/route53_record) | resource |
 | [aws_route53_record.local_cert_validation](https://registry.terraform.io/providers/hashicorp/aws/latest/docs/resources/route53_record) | resource |
 | [aws_route53_record.local_cert_validation_addtl](https://registry.terraform.io/providers/hashicorp/aws/latest/docs/resources/route53_record) | resource |
 | [aws_acmpca_certificate_authority.private_ca](https://registry.terraform.io/providers/hashicorp/aws/latest/docs/data-sources/acmpca_certificate_authority) | data source |
 | [aws_region.current](https://registry.terraform.io/providers/hashicorp/aws/latest/docs/data-sources/region) | data source |
+| [aws_route53_zone.addtl_cross_zone](https://registry.terraform.io/providers/hashicorp/aws/latest/docs/data-sources/route53_zone) | data source |
 | [aws_route53_zone.addtl_local_zone](https://registry.terraform.io/providers/hashicorp/aws/latest/docs/data-sources/route53_zone) | data source |
 | [aws_route53_zone.cross_zone](https://registry.terraform.io/providers/hashicorp/aws/latest/docs/data-sources/route53_zone) | data source |
 | [aws_route53_zone.local_zone](https://registry.terraform.io/providers/hashicorp/aws/latest/docs/data-sources/route53_zone) | data source |
@@ -357,37 +521,45 @@ Available targets:
 ## Inputs
 
 | Name | Description | Type | Default | Required |
-|------|-------------|------|---------|:--------:|
-| <a name="input_additional_domain_zones"></a> [additional\_domain\_zones](#input\_additional\_domain\_zones) | Additional domain zones to use for the Certificate domain. | `set(string)` | `[]` | no |
-| <a name="input_alerts"></a> [alerts](#input\_alerts) | Enable alerts for ACM certificate | <pre>object({<br/>    enabled       = optional(bool, false)<br/>    priority      = optional(number, 3)<br/>    sns_topic_arn = optional(string, "")<br/>  })</pre> | `{}` | no |
-| <a name="input_certificate_type"></a> [certificate\_type](#input\_certificate\_type) | The type of ACM certificate to create, either 'internal', 'external' or 'imported'. Defaults to 'external'. | `string` | `"external"` | no |
-| <a name="input_create"></a> [create](#input\_create) | Flag to create the ACM certificate. Defaults to true. | `bool` | `true` | no |
-| <a name="input_cross_account"></a> [cross\_account](#input\_cross\_account) | The cross account to use for the Certificate domain, aws.cross\_account provider must be set to module. | `bool` | `false` | no |
-| <a name="input_domain_alias"></a> [domain\_alias](#input\_domain\_alias) | The domain alias to use for the Certificate domain | `string` | `""` | no |
-| <a name="input_domain_alternates"></a> [domain\_alternates](#input\_domain\_alternates) | The domain alternate aliases to use for the Certificate domain | `list(string)` | `[]` | no |
-| <a name="input_domain_zone"></a> [domain\_zone](#input\_domain\_zone) | The domain zone to use for the Certificate domain zone | `string` | `"example.com"` | no |
-| <a name="input_early_renewal_days"></a> [early\_renewal\_days](#input\_early\_renewal\_days) | The duration in days before the certificate expires to start early renewal, only available for internal Certs. Defaults to 30 days. | `string` | `0` | no |
-| <a name="input_external_dns_zone"></a> [external\_dns\_zone](#input\_external\_dns\_zone) | (optional) allows the module work with external record validation out of Route53, defaults to false | `bool` | `false` | no |
-| <a name="input_extra_tags"></a> [extra\_tags](#input\_extra\_tags) | n/a | `map(string)` | `{}` | no |
-| <a name="input_imported_cert_secret_name"></a> [imported\_cert\_secret\_name](#input\_imported\_cert\_secret\_name) | The name of the secret in AWS Secrets Manager where the imported certificate is stored. | `string` | `""` | no |
-| <a name="input_internal_ca_arn"></a> [internal\_ca\_arn](#input\_internal\_ca\_arn) | The ARN of the internal CA to use for the Certificate domain, if not provided, a new CA will be created. | `string` | `""` | no |
-| <a name="input_is_hub"></a> [is\_hub](#input\_is\_hub) | Establish this is a HUB or spoke configuration | `bool` | `false` | no |
-| <a name="input_name"></a> [name](#input\_name) | The name of the ACM certificate module, used for naming resources. | `string` | `""` | no |
-| <a name="input_name_prefix"></a> [name\_prefix](#input\_name\_prefix) | The prefix for the ACM certificate module, used for naming resources. | `string` | `"managed-cert"` | no |
-| <a name="input_options"></a> [options](#input\_options) | Additional options for the ACM certificate, such as tags and validation methods. | `any` | `{}` | no |
-| <a name="input_org"></a> [org](#input\_org) | n/a | <pre>object({<br/>    organization_name = string<br/>    organization_unit = string<br/>    environment_type  = string<br/>    environment_name  = string<br/>  })</pre> | n/a | yes |
-| <a name="input_private_zone"></a> [private\_zone](#input\_private\_zone) | Required to search the Route53 zone in a private zone. Defaults to false | `bool` | `false` | no |
-| <a name="input_spoke_def"></a> [spoke\_def](#input\_spoke\_def) | n/a | `string` | `"001"` | no |
+| ---- | ----------- | ---- | ------- | :------: |
+| <a name="input_additional_domain_zones"></a> [additional\_domain\_zones](#input\_additional\_domain\_zones) | (Optional) Extra Route53 zones used to validate SANs outside domain\_zone. Used for cross-account validation only with cross\_account\_additional\_zones. Default: []. | `set(string)` | `[]` | no |
+| <a name="input_alerts"></a> [alerts](#input\_alerts) | (Optional) Alert metadata forwarded by parent modules. Accepted for interface compatibility; no alarms are created. Default: {}. | <pre>object({<br/>    enabled       = optional(bool, false)<br/>    priority      = optional(number, 3)<br/>    sns_topic_arn = optional(string, "")<br/>  })</pre> | `{}` | no |
+| <a name="input_certificate_type"></a> [certificate\_type](#input\_certificate\_type) | (Optional) Certificate mode: external (public ACM certificate, DNS validated), internal (issued by AWS Private CA) or imported (loaded from Secrets Manager). Default: "external". | `string` | `"external"` | no |
+| <a name="input_create"></a> [create](#input\_create) | (Optional) Set to false to skip every ACM and Route53 resource. Default: true. | `bool` | `true` | no |
+| <a name="input_cross_account"></a> [cross\_account](#input\_cross\_account) | (Optional) Validate the certificate in a Route53 zone of another AWS account, reached through the aws.cross\_account provider. Default: false. | `bool` | `false` | no |
+| <a name="input_cross_account_additional_zones"></a> [cross\_account\_additional\_zones](#input\_cross\_account\_additional\_zones) | (Optional) With cross\_account, look up additional\_domain\_zones in the cross account and write their validation records there. Default: false. | `bool` | `false` | no |
+| <a name="input_domain_alias"></a> [domain\_alias](#input\_domain\_alias) | (Optional) Host label prepended to domain\_zone, e.g. "app" gives "app.example.com". Default: "". | `string` | `""` | no |
+| <a name="input_domain_alternates"></a> [domain\_alternates](#input\_domain\_alternates) | (Optional) Subject Alternative Names (SANs) of the certificate, as full domain names. Default: []. | `list(string)` | `[]` | no |
+| <a name="input_domain_zone"></a> [domain\_zone](#input\_domain\_zone) | (Required for external/internal) Primary DNS zone of the certificate, also the Route53 zone used for DNS validation. Default: "example.com". | `string` | `"example.com"` | no |
+| <a name="input_early_renewal_days"></a> [early\_renewal\_days](#input\_early\_renewal\_days) | (Optional) Days before expiry when ACM renews an internal certificate. Only used for internal certificates; 0 keeps the ACM default. Default: 0. | `string` | `0` | no |
+| <a name="input_external_dns_zone"></a> [external\_dns\_zone](#input\_external\_dns\_zone) | (Optional) Skip Route53 entirely and publish the records from the acm\_certificate\_validation\_options output in an external DNS provider. Default: false. | `bool` | `false` | no |
+| <a name="input_extra_tags"></a> [extra\_tags](#input\_extra\_tags) | Extra tags to add to the resources | `map(string)` | `{}` | no |
+| <a name="input_imported_cert_secret_name"></a> [imported\_cert\_secret\_name](#input\_imported\_cert\_secret\_name) | (Required for imported) Name of the Secrets Manager secret holding the certificate as JSON with base64-encoded key, public\_key and optional cert\_chain. Default: "". | `string` | `""` | no |
+| <a name="input_internal_ca_arn"></a> [internal\_ca\_arn](#input\_internal\_ca\_arn) | (Required for internal) ARN of an existing, active AWS Private CA that issues the certificate. Default: "". | `string` | `""` | no |
+| <a name="input_is_hub"></a> [is\_hub](#input\_is\_hub) | Is this a hub or spoke configuration? | `bool` | `false` | no |
+| <a name="input_name"></a> [name](#input\_name) | (Optional) Explicit Name tag for the certificate. Overrides name\_prefix when set. Default: "". | `string` | `""` | no |
+| <a name="input_name_prefix"></a> [name\_prefix](#input\_name\_prefix) | (Optional) Prefix for the generated Name tag "<name\_prefix>-<system\_name>" when name is empty. Default: "managed-cert". | `string` | `"managed-cert"` | no |
+| <a name="input_options"></a> [options](#input\_options) | (Optional) ACM certificate options: certificate\_transparency (bool), exportable (bool) and key\_algorithm (string). Keys left out keep the ACM default. Default: {}. | `any` | `{}` | no |
+| <a name="input_org"></a> [org](#input\_org) | Organization details | <pre>object({<br/>    organization_name = string<br/>    organization_unit = string<br/>    environment_type  = string<br/>    environment_name  = string<br/>  })</pre> | n/a | yes |
+| <a name="input_private_zone"></a> [private\_zone](#input\_private\_zone) | (Optional) Look up the validation zones as private Route53 hosted zones. Default: false. | `bool` | `false` | no |
+| <a name="input_spoke_def"></a> [spoke\_def](#input\_spoke\_def) | Spoke ID Number, must be a 3 digit number | `string` | `"001"` | no |
 
 ## Outputs
 
 | Name | Description |
-|------|-------------|
-| <a name="output_acm_certificate_arn"></a> [acm\_certificate\_arn](#output\_acm\_certificate\_arn) | ARN of the ACM certificate created or imported by this module. |
+| ---- | ----------- |
+| <a name="output_acm_certificate_arn"></a> [acm\_certificate\_arn](#output\_acm\_certificate\_arn) | ARN of the ACM certificate created or imported by this module. For Route53-validated external certificates the ARN is returned only after validation completes. |
+| <a name="output_acm_certificate_domain_name"></a> [acm\_certificate\_domain\_name](#output\_acm\_certificate\_domain\_name) | Primary domain name of the certificate. Null when create is false. |
 | <a name="output_acm_certificate_expire_date"></a> [acm\_certificate\_expire\_date](#output\_acm\_certificate\_expire\_date) | Certificate expiration timestamp reported by ACM. |
-| <a name="output_acm_certificate_renewal_elegibility"></a> [acm\_certificate\_renewal\_elegibility](#output\_acm\_certificate\_renewal\_elegibility) | ACM renewal eligibility state for the managed certificate. |
+| <a name="output_acm_certificate_id"></a> [acm\_certificate\_id](#output\_acm\_certificate\_id) | ID of the ACM certificate (same value as the unvalidated ARN). Null when create is false. |
+| <a name="output_acm_certificate_issue_date"></a> [acm\_certificate\_issue\_date](#output\_acm\_certificate\_issue\_date) | Start of the certificate validity period (not\_before) reported by ACM. |
+| <a name="output_acm_certificate_key_algorithm"></a> [acm\_certificate\_key\_algorithm](#output\_acm\_certificate\_key\_algorithm) | Key algorithm of the certificate (for example RSA\_2048 or EC\_prime256v1). Null when create is false. |
+| <a name="output_acm_certificate_renewal_elegibility"></a> [acm\_certificate\_renewal\_elegibility](#output\_acm\_certificate\_renewal\_elegibility) | Deprecated: misspelled alias of acm\_certificate\_renewal\_eligibility, kept for backward compatibility. |
+| <a name="output_acm_certificate_renewal_eligibility"></a> [acm\_certificate\_renewal\_eligibility](#output\_acm\_certificate\_renewal\_eligibility) | ACM renewal eligibility state for the managed certificate. |
 | <a name="output_acm_certificate_status"></a> [acm\_certificate\_status](#output\_acm\_certificate\_status) | Current ACM certificate status returned by AWS. |
+| <a name="output_acm_certificate_subject_alternative_names"></a> [acm\_certificate\_subject\_alternative\_names](#output\_acm\_certificate\_subject\_alternative\_names) | Subject alternative names on the certificate, as reported by ACM. Null when create is false. |
 | <a name="output_acm_certificate_validation_options"></a> [acm\_certificate\_validation\_options](#output\_acm\_certificate\_validation\_options) | Domain validation records to publish when using external DNS automation for public certificates. |
+| <a name="output_acm_certificate_validation_record_fqdns"></a> [acm\_certificate\_validation\_record\_fqdns](#output\_acm\_certificate\_validation\_record\_fqdns) | FQDNs of the Route53 validation records managed by this module. Empty when Route53 validation is not used. |
 
 
 
